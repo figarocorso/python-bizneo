@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import ast
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -15,6 +16,7 @@ from src.api.absences_tasks import (
 from src.api.bizneo_requestor import get_user, get_users, get_user_full_details, update_user_slack_id
 from src.api.reports_tasks import get_time_report
 from src.api.webhook import send_message_to_webhook
+from src.browser import holidays
 from src.browser.library import add_expected_schedule, login_into
 
 
@@ -53,6 +55,82 @@ def reports():
     pass
 
 
+@admin.group()
+def holiday():
+    """Manage public holidays (uses the web UI with the logged in browser profile)."""
+
+
+headless_option = click.option(
+    "--headless/--headed", default=True, help="Run the browser without a window (default)"
+)
+
+
+@holiday.command(name="add")
+@click.option("--name", type=str, required=True, help="Name of the holiday")
+@click.option("--date", "day", type=click.DateTime(["%Y-%m-%d"]), required=True, help="Date (YYYY-MM-DD)")
+@click.option("--kind", type=click.Choice(holidays.KINDS), required=True, help="Kind of holiday")
+@click.option("--dry-run", is_flag=True, help="Fill the form without saving it")
+@headless_option
+def holiday_add(name, day, kind, dry_run, headless):
+    """Create a holiday, not assigned to any calendar."""
+    with _holidays_session(headless) as page:
+        created_holiday, created = holidays.add_holiday(page, name, day.date(), kind, dry_run)
+
+    if created:
+        click.echo(f"Holiday created: id={created_holiday.holiday_id} {created_holiday.date} {name}")
+    elif created_holiday:
+        click.echo(f"Already exists, nothing done: id={created_holiday.holiday_id} {day.date()} {name}")
+    else:
+        click.echo(f"Dry-run, would create: {day.date()} {kind} {name}")
+
+
+@holiday.command(name="assign")
+@click.option("--holiday-id", type=str, required=True, help="Holiday id, as shown by 'holiday list'")
+@click.option(
+    "--calendar",
+    "wanted",
+    type=str,
+    required=True,
+    multiple=True,
+    help="Work calendar name or id (repeatable)",
+)
+@click.option("--dry-run", is_flag=True, help="Preview the calendars to add without saving")
+@headless_option
+def holiday_assign(holiday_id, wanted, dry_run, headless):
+    """Add work calendars to a holiday, keeping the ones it already has."""
+    with _holidays_session(headless) as page:
+        calendars = holidays.list_calendars(page)
+        calendar_ids = holidays.resolve_calendars(calendars, wanted)
+        name, day, added = holidays.assign_holiday(page, holiday_id, calendar_ids, dry_run)
+
+    if not added:
+        click.echo(f"Already assigned, nothing done: {day} {name}")
+        return
+    prefix = "Dry-run, would assign" if dry_run else "Assigned"
+    click.echo(f"{prefix} {day} {name} to: {', '.join(calendars[c] for c in added)}")
+
+
+@holiday.command(name="list")
+@click.option("--year", type=int, default=datetime.now().year, help="Year to list (default: current)")
+@click.option("--all-calendars", is_flag=True, help="Also list the holidays of every work calendar")
+@headless_option
+def holiday_list(year, all_calendars, headless):
+    """List the holidays of a year."""
+    with _holidays_session(headless) as page:
+        year_holidays = holidays.list_holidays(page, year)
+        click.echo(f"Holidays {year}: {len(year_holidays)}")
+        for item in year_holidays:
+            click.echo(f"  id={item.holiday_id} {item.date} [{item.kind}] {item.name}")
+
+        if not all_calendars:
+            return
+        for calendar_id, calendar_name in holidays.list_calendars(page).items():
+            calendar_holidays = holidays.list_calendar_holidays(page, calendar_id, year)
+            click.echo(f"\n{calendar_name} (id={calendar_id}): {len(calendar_holidays)}")
+            for day, name, kind in calendar_holidays:
+                click.echo(f"  {day} [{kind}] {name}")
+
+
 @absences.command()
 @click.option("--kind", type=str, required=True, help="Kind of the absence to add")
 @click.option("--start_at", type=str, required=True, help="Date of the absence to add")
@@ -76,6 +154,15 @@ def delete(start_at, end_at, user_id, dry_run):
         delete_absence_for_user(user_id, start_at, end_at, dry_run)
     else:
         delete_absence_for_all_users(start_at, end_at, dry_run)
+
+
+@contextmanager
+def _holidays_session(headless):
+    try:
+        with holidays.holidays_page(headless) as page:
+            yield page
+    except holidays.HolidayError as error:
+        raise click.ClickException(str(error))
 
 
 def parse_dict(ctx, param, value):
@@ -240,7 +327,7 @@ def individual_reports(comment, start_at, end_at, webhook, headers, taxon, dry_r
     success_count = 0
     error_count = 0
     for user, user_headers, user_report in pending_messages:
-        click.echo(f"\n{'-'*60}")
+        click.echo(f"\n{'-' * 60}")
         click.echo(f"→ {user.first_name} {user.last_name} (slack_id={user.slack_id})")
         click.echo(f"Headers: {user_headers}")
         click.echo(f"\n{user_report}")
@@ -254,7 +341,7 @@ def individual_reports(comment, start_at, end_at, webhook, headers, taxon, dry_r
             else:
                 click.echo(f"❌ Error: {response}")
                 error_count += 1
-    click.echo(f"{'-'*60}\n")
+    click.echo(f"{'-' * 60}\n")
 
     click.echo(f"=== {'Dry-run' if dry_run else 'Sending'} summary ===")
     click.echo(f"  - {'Would send' if dry_run else 'Sent'}: {success_count}")
@@ -341,11 +428,11 @@ def test_single_user(email, comment, start_at, end_at, webhook, dry_run):
     click.echo(f"Dry-run mode: {'ON' if dry_run else 'OFF'}\n")
 
     if dry_run:
-        click.echo(f"{'='*60}")
+        click.echo(f"{'=' * 60}")
         click.echo(f"DRY-RUN: Would send to {user.first_name} {user.last_name}")
         click.echo(f"Webhook: {webhook}")
         click.echo(f"\nReport content:\n{user_report}")
-        click.echo(f"{'='*60}\n")
+        click.echo(f"{'=' * 60}\n")
     else:
         # Prepare headers with user's slack channel
         headers = {"channel-id": user.slack_id}
